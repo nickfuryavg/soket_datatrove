@@ -1,17 +1,42 @@
-# FineWeb base processing (no dedup): WARC -> filters -> jsonl. Run on the login node (it only submits the job):
+# Settings for scripts/nl_filter/filter_nl.py: it reads Common Crawl WARC files, runs the FineWeb filters and
+# writes the pages that pass. No deduplication.
+# Run it on the login node (it only submits the Slurm job):
 #   python scripts/nl_filter/filter_nl.py --config scripts/configs/filter_nl.yaml
+
 input:
-  path: /data/commoncrawl/CC-MAIN-2023-50/segments   # folder with the WARC files (local or s3://)
-  glob: "*/warc/*"                                   # the .warc.gz files under it
-  limit: -1                                          # max documents per task (-1 = all; small number for tests)
-output: /data/fineweb/CC-MAIN-2023-50                # output/, removed/<n>_<filter>/, logs/ (new folder per run)
-languages: [en]                                      # LanguageFilter keeps these (FineWeb: en)
+  # folder with the WARC files (a local folder or s3://...)
+  path: /data/commoncrawl/CC-MAIN-2023-50/segments
+  # which files inside that folder to read: Common Crawl keeps them in <segment>/warc/
+  glob: "*/warc/*"
+  # how many pages each task reads at most. -1 = read everything.
+  # use a small number (e.g. 2000) for a quick test run
+  limit: -1
+
+# where everything is written. Use a new folder for every run. Inside it you get:
+#   output/                   the pages that passed every filter
+#   removed/1_url/ ... 6_fineweb_qual/   the pages each filter dropped (one folder per filter)
+#   logs/stats.json           how many pages went in and out of every step
+output: /data/fineweb/CC-MAIN-2023-50
+
+# languages to keep (language codes, e.g. [en] or [en, hi]). FineWeb keeps only english.
+# pages in other languages go to removed/2_non_english/<language>/
+languages: [en]
+
 slurm:
+  # name of the job in squeue
   job_name: nl_filter
-  tasks: 140                                         # <= number of WARC files; keep it fixed to resume a run
-  workers: -1                                        # tasks running at the same time (-1 = no limit)
+  # how many pieces the work is split into. Each task reads its share of the WARC files,
+  # so use at most the number of WARC files. Keep the same number if you run it again:
+  # finished tasks are skipped and only the missing ones run
+  tasks: 140
+  # how many tasks may run at the same time. -1 = no limit (as many as Slurm allows)
+  workers: -1
+  # Slurm partition to run on
   partition: defq
+  # time limit for each task (hours:minutes:seconds)
   time: "10:00:00"
+  # CPUs and memory (GB per CPU) for each task. The filters use one CPU each
   cpus_per_task: 2
   mem_per_cpu_gb: 4
+  # python environment with datatrove installed; every task activates it before it starts
   venv_path: /projects/data/datasets/code_data/sai_rupesh/datatrove/.venv/bin/activate
