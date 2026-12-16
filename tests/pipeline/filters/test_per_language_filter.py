@@ -21,7 +21,7 @@ from datatrove.pipeline.filters import (
 )
 from datatrove.pipeline.formatters import FTFYFormatter, PIIFormatter, SymbolLinesFormatter
 from datatrove.pipeline.readers import WarcReader
-from datatrove.pipeline.writers.jsonl import JsonlWriter
+from datatrove.pipeline.writers import JsonlWriter, ParquetWriter
 
 from ...utils import require_nltk
 
@@ -114,7 +114,7 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
                 FTFYFormatter,
                 PIIFormatter,
                 SymbolLinesFormatter,
-                JsonlWriter,
+                ParquetWriter,
             ],
         )
         lid, per_language = executor.pipeline[3], executor.pipeline[4]

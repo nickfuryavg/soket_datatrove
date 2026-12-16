@@ -23,7 +23,7 @@ from datatrove.pipeline.extractors import Trafilatura
 from datatrove.pipeline.filters import LanguageFilter, PerLanguageFilter, URLFilter
 from datatrove.pipeline.formatters import FTFYFormatter, PIIFormatter, SymbolLinesFormatter
 from datatrove.pipeline.readers import WarcReader
-from datatrove.pipeline.writers.jsonl import JsonlWriter
+from datatrove.pipeline.writers import JsonlWriter, ParquetWriter
 
 
 def build_executor(config: dict) -> SlurmPipelineExecutor:
@@ -38,7 +38,13 @@ def build_executor(config: dict) -> SlurmPipelineExecutor:
                 glob_pattern=config["input"]["glob"],  # we want the warc files
                 limit=config["input"]["limit"],  # max documents per task, -1 = all (use a small number to test)
             ),
-            URLFilter(exclusion_writer=JsonlWriter(f"{out}/removed/url")),
+            URLFilter(
+                exclusion_writer=JsonlWriter(
+                    f"{out}/removed/url",
+                    output_filename="${rank}.jsonl",
+                    compression=None,  # plain jsonl, no gzip
+                )
+            ),
             Trafilatura(favour_precision=True),
             # GlotLID only labels the language and script (e.g. hin + Deva), it does not remove anything
             LanguageFilter(backend="glotlid", label_only=True),
@@ -48,16 +54,17 @@ def build_executor(config: dict) -> SlurmPipelineExecutor:
                 languages=config["languages"],
                 exclusion_writer=JsonlWriter(
                     f"{out}/removed",
-                    # folder structure: reason/language/file, e.g. removed/gopher_qual/hin_Deva/00000.jsonl.gz
-                    output_filename="${filter_reason}/${language}_${language_script}/${rank}.jsonl.gz",
+                    # folder structure: reason/language/file, e.g. removed/gopher_qual/hin_Deva/00000.jsonl
+                    output_filename="${filter_reason}/${language}_${language_script}/${rank}.jsonl",
+                    compression=None,
                 ),
             ),
             FTFYFormatter(),  # fix encoding issues. Important in a multilingual setting
             PIIFormatter(),  # remove PII
             SymbolLinesFormatter(symbols_to_remove=["|"], replace_char="\n"),  # fix trafilatura table artifacts
-            JsonlWriter(
+            ParquetWriter(
                 f"{out}/output",
-                output_filename="${language}_${language_script}/${rank}.jsonl.gz",  # one folder per language
+                output_filename="${language}_${language_script}/${rank}.parquet",  # one folder per language
             ),
         ],
         tasks=slurm["tasks"],  # keep the same number when you re-run: finished tasks are skipped

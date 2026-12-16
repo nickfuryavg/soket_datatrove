@@ -13,8 +13,8 @@ input:
   limit: -1
 
 # where everything is written. Use a new folder for every run. Inside it you get:
-#   output/<language>/          the pages that passed, e.g. output/hin_Deva/, output/eng_Latn/
-#   removed/<reason>/<language>/  the pages each filter dropped, e.g. removed/gopher_qual/tel_Telu/ (removed/url/ for the url filter)
+#   output/<language>/          the pages that passed (parquet), e.g. output/hin_Deva/, output/eng_Latn/
+#   removed/<reason>/<language>/  the pages each filter dropped (jsonl), e.g. removed/gopher_qual/tel_Telu/ (removed/url/ for the url filter)
 #   logs/stats.json             how many pages went in and out of every step (and kept_<language> counts)
 output: /data/fineweb2/CC-MAIN-2023-50
 
