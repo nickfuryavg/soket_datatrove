@@ -13,15 +13,20 @@ input:
   # use a small number (e.g. 2000) for a quick test run
   limit: -1
 
-# where everything is written. Use a new folder for every run. Inside it you get:
-#   output/<language>/          final result (parquet: text, id, metadata), e.g. output/hin_Deva/, output/eng_Latn/
-#   filtered/<language>/        the pages that passed the filters, before dedup (parquet)
-#   removed/<reason>/<language>/  the pages each filter dropped (jsonl), e.g. removed/gopher_qual/tel_Telu/
-#                               (removed/url/ for the url filter, removed/dedup/<language>/ for the duplicates)
-#   minhash/<language>/         dedup work files
-#   logs/filter/stats.json      how many pages went in and out of every step (and kept_<language> counts)
-#   logs/<language>/            logs of the dedup jobs
+# where everything is written. Keep the same folder for every batch. Inside it you get:
+#   output/<language>/<run_name>/   final result (parquet: text, id, metadata), e.g. output/hin_Deva/batch_2026-12-16/
+#   filtered/<run_name>/<language>/ the pages that passed the filters, before dedup (parquet)
+#   removed/<run_name>/<reason>/<language>/  the pages each filter dropped (jsonl), e.g. removed/<run_name>/gopher_qual/tel_Telu/
+#                               (removed/<run_name>/url/ for the url filter, removed/<run_name>/dedup/<language>/ for duplicates)
+#   minhash/<run_name>/<language>/  dedup work files of this batch (can be deleted when the batch is done)
+#   minhash_index/<language>/       MinHash signatures of every batch so far: new batches are deduplicated against it
+#   logs/<run_name>/filter/stats.json  how many pages went in and out of every step (and kept_<language> counts)
+#   logs/<run_name>/<language>/     logs of the dedup jobs
 output: /projects/data/home_backup2/sandipan/Data_Processing/output_intemediate/soket_datatrove
+
+# name of this batch of data: a new name for every new batch (e.g. the date). All its files, logs and Slurm
+# jobs carry it, so batches never overwrite or skip each other. Re-running with the SAME name resumes that batch.
+run_name: batch_2026-12-16
 
 # which languages to keep, as <language>_<script> codes, e.g. [hin_Deva, tel_Telu, eng_Latn].
 # null = every language that has a config (plus english). Others go to removed/not_selected/<language>/
@@ -48,6 +53,9 @@ language_configs: fineweb2_languages
 dedup:
   # false = no dedup: the filter job writes straight to output/
   enabled: true
+  # true = also remove pages that are near-duplicates of pages in earlier batches (minhash_index/), and add
+  # this batch to the index. Run the batches one after the other, not at the same time
+  incremental: true
   # job 2 (buckets) runs 14 buckets x this many tasks. For a whole crawl use e.g. 10
   tasks_per_bucket: 1
   bucket_cpus_per_task: 3

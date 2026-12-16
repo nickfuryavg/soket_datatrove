@@ -610,11 +610,18 @@ From web crawl to `.bin/.idx`, for many languages, in two runs (each one command
 1. [filter_nl_multilingual.py](scripts/nl_filter/filter_nl_multilingual.py) with
    [filter_nl_multilingual.yaml](scripts/configs/filter_nl_multilingual.yaml): WARC -> text -> language (GlotLID)
    -> the [FineWeb-2](https://github.com/huggingface/fineweb-2) filters of each language (English: FineWeb) ->
-   MinHash dedup per language -> `output/<language>/*.parquet` (`text`, `id`, `metadata`).
+   MinHash dedup per language -> `output/<language>/<run_name>/*.parquet` (`text`, `id`, `metadata`).
    Needs `".[io,processing,multilingual]"`.
 2. `python scripts/megatron_tokenize/tokenize_megatron.py --per-folder --id-key id --quality-key none
-   --input <output>/output --idxbin /data/idxbin`: every language folder -> `/data/idxbin/<language>/` (one
-   Megatron dataset per language, so the training mix can weight each one).
+   --input <output>/output --idxbin /data/idxbin`: every language and batch folder ->
+   `/data/idxbin/<language>/<run_name>/` (Megatron datasets the training mix can weight).
+
+New data in batches: keep the same `output` and give every batch a new `run_name` (e.g. `batch_2026-12-16`). Each
+batch writes its own files, logs and Slurm jobs, so batches never overwrite or skip each other; re-running with the
+same `run_name` resumes that batch. With `dedup.incremental: true` (default), a batch is also deduplicated against
+every earlier batch through the MinHash index `minhash_index/<language>/`, and then added to it, so only new pages
+reach `output/`. Run batches one after the other (two batches deduplicated at the same time don't see each other).
+Re-running step 2 on `<output>/output` only tokenizes the new batch folders: finished ones are skipped.
 
 The steps can also be run on their own:
 ```bash

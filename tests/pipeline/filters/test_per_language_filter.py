@@ -118,6 +118,7 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         with open(SCRIPT_CONFIG) as f:
             self.config = yaml.safe_load(f)
         self.config["output"] = "/out"
+        self.config["run_name"] = "b1"
         self.config["language_configs"] = os.path.abspath(CONFIGS)
 
     def test_pipeline(self):
@@ -140,10 +141,33 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         self.assertEqual((lid.backend, lid.label_only), ("glotlid", True))
         self.assertEqual(per_language.config_folder, os.path.abspath(CONFIGS))
         self.assertEqual(per_language.language_aliases["anp_Deva"], "hin_Deva")
-        self.assertEqual(per_language.exclusion_writer.output_folder.path, "/out/removed")
-        self.assertEqual(executor.pipeline[-1].output_folder.path, "/out/filtered")  # dedup writes output/
+        self.assertEqual(per_language.exclusion_writer.output_folder.path, "/out/removed/b1")
+        self.assertEqual(executor.pipeline[1].exclusion_writer.output_folder.path, "/out/removed/b1/url")
+        self.assertEqual(executor.pipeline[-1].output_folder.path, "/out/filtered/b1")  # dedup writes output/
+        self.assertEqual(executor.logging_dir.path, "/out/logs/b1/filter")
+        self.assertEqual(executor.job_name, "nl_filter_multilingual_b1")
         self.config["dedup"]["enabled"] = False
-        self.assertEqual(self.script.build_executor(self.config).pipeline[-1].output_folder.path, "/out/output")
+        writer = self.script.build_executor(self.config).pipeline[-1]
+        self.assertEqual(writer.output_folder.path, "/out/output")
+        self.assertEqual(writer.output_filename.template, "${language}_${language_script}/b1/${rank}.parquet")
+
+    def test_run_name_required(self):
+        for bad in (None, "", "a/b", "a b", "${rank}"):
+            self.config["run_name"] = bad
+            with self.assertRaises(ValueError):
+                self.script.build_executor(self.config)
+
+    def test_batches_do_not_clash(self):
+        """two batches into one output folder: different files, logs and job names"""
+        self.config["languages"] = ["hin_Deva"]
+        first = self.script.build_executors(self.config)
+        self.config["run_name"] = "b2"
+        second = self.script.build_executors(self.config)
+        for a, b in zip(first, second):
+            self.assertNotEqual(a.logging_dir.path, b.logging_dir.path)
+            self.assertNotEqual(a.job_name, b.job_name)
+        self.assertEqual(second[1].pipeline[0].data_folder.path, "/out/filtered/b2/hin_Deva")
+        self.assertEqual(second[4].pipeline[-1].output_folder.path, "/out/output/hin_Deva/b2")
 
     def test_dedup_jobs(self):
         self.config["languages"] = ["hin_Deva", "eng_Latn"]
@@ -151,24 +175,30 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         names = [ex.job_name for ex in executors]
         self.assertEqual(
             names,
-            ["nl_filter_multilingual"]
-            + [f"nl_filter_multilingual_{lang}_mh{i}" for lang in ("hin_Deva", "eng_Latn") for i in (1, 2, 3, 4)],
+            ["nl_filter_multilingual_b1"]
+            + [f"nl_filter_multilingual_b1_{lang}_mh{i}" for lang in ("hin_Deva", "eng_Latn") for i in (1, 2, 3, 4)],
         )
         for start in (1, 5):  # each language: mh1 waits for the filter job, then each job for the one before it
             chain = [executors[0]] + executors[start : start + 4]
             for before, after in zip(chain, chain[1:]):
                 self.assertIs(after.depends, before)
         hindi = executors[1:5]
-        self.assertEqual(hindi[0].pipeline[0].data_folder.path, "/out/filtered/hin_Deva")
+        self.assertEqual(hindi[0].pipeline[0].data_folder.path, "/out/filtered/b1/hin_Deva")
         self.assertEqual(hindi[0].pipeline[1].language, "hin_Deva")
         self.assertEqual(hindi[1].world_size, 14 * self.config["dedup"]["tasks_per_bucket"])
         self.assertEqual(hindi[2].world_size, 1)
-        self.assertEqual(hindi[3].pipeline[-1].output_folder.path, "/out/output/hin_Deva")
-        self.assertEqual(hindi[3].pipeline[1].exclusion_writer.output_folder.path, "/out/removed/dedup/hin_Deva")
+        self.assertEqual(hindi[3].pipeline[-1].output_folder.path, "/out/output/hin_Deva/b1")
+        self.assertEqual(hindi[3].pipeline[1].exclusion_writer.output_folder.path, "/out/removed/b1/dedup/hin_Deva")
+        # incremental: the buckets job matches against all earlier batches and adds this one to the index
+        buckets = hindi[1].pipeline[0]
+        self.assertEqual(buckets.index_folder.path, "/out/minhash_index/hin_Deva")
+        self.assertEqual((buckets.create_index_name, buckets.only_dedup_in_index), ("b1", False))
+        self.config["dedup"]["incremental"] = False
+        self.assertIsNone(self.script.build_executors(self.config)[2].pipeline[0].index_folder)
         # --dedup-only: only the dedup jobs of the given languages, no dependency on a filter job
         only = self.script.build_executors(self.config, dedup_languages=["tel_Telu"])
         self.assertEqual(
-            [ex.job_name for ex in only], [f"nl_filter_multilingual_tel_Telu_mh{i}" for i in (1, 2, 3, 4)]
+            [ex.job_name for ex in only], [f"nl_filter_multilingual_b1_tel_Telu_mh{i}" for i in (1, 2, 3, 4)]
         )
         self.assertIsNone(only[0].depends)
 
@@ -190,7 +220,7 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         self.config.update(output=tmp, languages=["tam_Taml"])
         executors = self.script.build_executors(self.config)
         self.script.add_placeholders(executors)
-        self.assertEqual(pq.read_table(f"{tmp}/filtered/tam_Taml/placeholder.parquet").num_rows, 0)
+        self.assertEqual(pq.read_table(f"{tmp}/filtered/b1/tam_Taml/placeholder.parquet").num_rows, 0)
 
 
 if __name__ == "__main__":

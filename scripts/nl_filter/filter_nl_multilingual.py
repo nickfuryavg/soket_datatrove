@@ -3,12 +3,18 @@ This file runs the filtering of FineWeb 2 (https://huggingface.co/datasets/Huggi
 WARC files, for all languages at once (code: https://github.com/huggingface/fineweb-2), then removes near-duplicates
 in each language.
 
+Data comes in batches: every run has a run_name (e.g. batch_2026-12-16) and writes its own files and logs, so
+batches can share one output folder without overwriting or skipping each other.
+
 1. filter job: we extract the text of every page and find its language with GlotLID; every page goes through the
    filters of its own language, with the thresholds of scripts/configs/fineweb2_languages/<language>_<script>.yml
    (english uses the FineWeb filters); final touches: ftfy, pii removal, table artifacts
-   -> filtered/<language>/*.parquet   (output/<language>/ directly if dedup is off)
+   -> filtered/<run_name>/<language>/*.parquet   (output/<language>/<run_name>/ directly if dedup is off)
 2. dedup: for every language, MinHash deduplication as in FineWeb-2 (4 Slurm jobs, each one waits for the one
-   before it)                                                    -> output/<language>/*.parquet
+   before it). With dedup.incremental, the batch is also deduplicated against every earlier batch: the MinHash
+   index minhash_index/<language>/ keeps the signatures of all batches so far (and gets this batch's)
+                                                                 -> output/<language>/<run_name>/*.parquet
+   Run the batches one after the other: two batches deduplicated at the same time do not see each other.
 
 Run it on the login node, it only submits the Slurm jobs (the dedup jobs wait for the filter job):
     python scripts/nl_filter/filter_nl_multilingual.py --config scripts/configs/filter_nl_multilingual.yaml
@@ -45,6 +51,16 @@ MINHASH = MinhashConfig(
 PLACEHOLDER = "placeholder.parquet"  # empty file, see add_placeholders
 
 
+def run_name(config: dict) -> str:
+    """The name of this batch, used in its file, log and job names."""
+    name = str(config.get("run_name") or "").strip()
+    if not name or "/" in name or "$" in name or " " in name:
+        raise ValueError(
+            f"run_name {config.get('run_name')!r}: set a name like batch_2026-12-16 (no '/', '$', spaces)"
+        )
+    return name
+
+
 def slurm_args(config: dict) -> dict:
     slurm = config["slurm"]
     return {
@@ -60,14 +76,23 @@ def dedup_enabled(config: dict) -> bool:
     return config.get("dedup", {}).get("enabled", False)
 
 
+def incremental(config: dict) -> bool:
+    """Deduplicate against the earlier batches too (default: yes)."""
+    return config.get("dedup", {}).get("incremental", True)
+
+
 def build_executor(config: dict) -> SlurmPipelineExecutor:
     """The filter job: WARC -> text -> language -> that language's filters -> parquet per language."""
-    out = config["output"].rstrip("/")
+    out, run = config["output"].rstrip("/"), run_name(config)
     slurm = config["slurm"]
-    kept = f"{out}/filtered" if dedup_enabled(config) else f"{out}/output"
+    removed = f"{out}/removed/{run}"
+    if dedup_enabled(config):  # filtered/<run>/<language>/<rank>.parquet
+        kept, kept_name = f"{out}/filtered/{run}", "${language}_${language_script}/${rank}.parquet"
+    else:  # no dedup: straight to output/<language>/<run>/<rank>.parquet
+        kept, kept_name = f"{out}/output", "${language}_${language_script}/" + run + "/${rank}.parquet"
 
     return SlurmPipelineExecutor(
-        job_name=slurm["job_name"],
+        job_name=f"{slurm['job_name']}_{run}",
         pipeline=[
             WarcReader(
                 config["input"]["path"],
@@ -76,7 +101,7 @@ def build_executor(config: dict) -> SlurmPipelineExecutor:
             ),
             URLFilter(
                 exclusion_writer=JsonlWriter(
-                    f"{out}/removed/url",
+                    f"{removed}/url",
                     output_filename="${rank}.jsonl",
                     compression=None,  # plain jsonl, no gzip
                 )
@@ -91,8 +116,8 @@ def build_executor(config: dict) -> SlurmPipelineExecutor:
                 # e.g. anp_Deva -> hin_Deva: GlotLID often labels Hindi as a close Hindi-belt language
                 language_aliases=config.get("language_aliases"),
                 exclusion_writer=JsonlWriter(
-                    f"{out}/removed",
-                    # folder structure: reason/language/file, e.g. removed/gopher_qual/hin_Deva/00000.jsonl
+                    removed,
+                    # reason/language/file, e.g. removed/<run>/gopher_qual/hin_Deva/00000.jsonl
                     output_filename="${filter_reason}/${language}_${language_script}/${rank}.jsonl",
                     compression=None,
                 ),
@@ -100,16 +125,13 @@ def build_executor(config: dict) -> SlurmPipelineExecutor:
             FTFYFormatter(),  # fix encoding issues. Important in a multilingual setting
             PIIFormatter(),  # remove PII
             SymbolLinesFormatter(symbols_to_remove=["|"], replace_char="\n"),  # fix trafilatura table artifacts
-            ParquetWriter(
-                kept,
-                output_filename="${language}_${language_script}/${rank}.parquet",  # one folder per language
-            ),
+            ParquetWriter(kept, output_filename=kept_name),  # one folder per language
         ],
         tasks=slurm["tasks"],  # keep the same number when you re-run: finished tasks are skipped
         time=slurm["time"],
         cpus_per_task=slurm["cpus_per_task"],
         mem_per_cpu_gb=slurm["mem_per_cpu_gb"],
-        logging_dir=f"{out}/logs/filter",  # stats.json: how many documents went in and out of every step
+        logging_dir=f"{out}/logs/{run}/filter",  # stats.json: how many documents went in and out of every step
         **slurm_args(config),
     )
 
@@ -117,11 +139,14 @@ def build_executor(config: dict) -> SlurmPipelineExecutor:
 def build_dedup_executors(
     config: dict, language: str, depends: SlurmPipelineExecutor | None = None
 ) -> list[SlurmPipelineExecutor]:
-    """MinHash dedup of one language (FineWeb-2 settings): filtered/<language>/ -> output/<language>/.
-    The 4 jobs: signatures -> buckets -> clusters -> remove the duplicates; each waits for the one before."""
-    out, slurm, dedup = config["output"].rstrip("/"), config["slurm"], config["dedup"]
-    filtered, minhash, logs = f"{out}/filtered/{language}", f"{out}/minhash/{language}", f"{out}/logs/{language}"
-    name = f"{slurm['job_name']}_{language}"
+    """MinHash dedup of one language (FineWeb-2 settings): filtered/<run>/<language>/ -> output/<language>/<run>/.
+    The 4 jobs: signatures -> buckets -> clusters -> remove the duplicates; each waits for the one before.
+    With dedup.incremental, the buckets job also matches against minhash_index/<language>/ (all earlier batches)
+    and adds this batch's signatures to it."""
+    out, slurm, dedup, run = config["output"].rstrip("/"), config["slurm"], config["dedup"], run_name(config)
+    filtered, minhash = f"{out}/filtered/{run}/{language}", f"{out}/minhash/{run}/{language}"
+    logs = f"{out}/logs/{run}/{language}"
+    name = f"{slurm['job_name']}_{run}_{language}"
     # the same number of tasks for jobs 1 and 4: they must read the files in the same way
     tasks = {"tasks": slurm["tasks"], "time": slurm["time"], "mem_per_cpu_gb": slurm["mem_per_cpu_gb"]}
 
@@ -145,7 +170,18 @@ def build_dedup_executors(
         job_name=f"{name}_mh2",
         pipeline=[
             MinhashDedupBuckets(
-                input_folder=f"{minhash}/signatures", output_folder=f"{minhash}/buckets", config=MINHASH
+                input_folder=f"{minhash}/signatures",
+                output_folder=f"{minhash}/buckets",
+                config=MINHASH,
+                **(
+                    {
+                        "index_folder": f"{out}/minhash_index/{language}",  # signatures of the earlier batches
+                        "only_dedup_in_index": False,  # also duplicates inside this batch
+                        "create_index_name": run,  # add this batch to the index
+                    }
+                    if incremental(config)
+                    else {}
+                ),
             )
         ],
         tasks=MINHASH.num_buckets * dedup["tasks_per_bucket"],
@@ -178,10 +214,10 @@ def build_dedup_executors(
             MinhashDedupFilter(
                 input_folder=f"{minhash}/remove_ids",
                 exclusion_writer=JsonlWriter(
-                    f"{out}/removed/dedup/{language}", output_filename="${rank}.jsonl", compression=None
+                    f"{out}/removed/{run}/dedup/{language}", output_filename="${rank}.jsonl", compression=None
                 ),
             ),
-            ParquetWriter(f"{out}/output/{language}"),
+            ParquetWriter(f"{out}/output/{language}/{run}"),
         ],
         cpus_per_task=slurm["cpus_per_task"],
         logging_dir=f"{logs}/minhash_4_filter",
@@ -205,7 +241,7 @@ def build_executors(config: dict, dedup_languages: list[str] | None = None) -> l
 
 
 def add_placeholders(executors: list[SlurmPipelineExecutor]) -> None:
-    """Put an empty parquet file in the folder every dedup job reads (filtered/<language>/).
+    """Put an empty parquet file in the folder every dedup job reads (filtered/<run>/<language>/).
 
     A reader stops with "No files found" on an empty folder, so a language with no kept pages would make its dedup
     jobs fail. With this file they just read 0 pages (and write nothing to output/)."""
@@ -228,11 +264,15 @@ def main() -> None:
     parser.add_argument(
         "--dedup-only",
         action="store_true",
-        help="only submit the dedup jobs, for every language folder in <output>/filtered/ (after the filter job)",
+        help="only submit the dedup jobs, for every language folder in <output>/filtered/<run_name>/ (after the filter job)",
     )
     args = parser.parse_args()
     with open(args.config) as f:
         config = yaml.safe_load(f)
+    try:
+        run_name(config)
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
     # a relative language_configs path is taken from the folder of the yaml file, so it works from any folder
     config["language_configs"] = os.path.join(
         os.path.dirname(os.path.abspath(args.config)), config["language_configs"]
@@ -242,7 +282,9 @@ def main() -> None:
     if args.dedup_only:
         if not dedup_enabled(config):
             raise SystemExit("--dedup-only needs dedup.enabled: true")
-        filtered = os.path.join(config["output"], "filtered")
+        filtered = os.path.join(config["output"], "filtered", run_name(config))
+        if not os.path.isdir(filtered):
+            raise SystemExit(f"{filtered} does not exist: run the filter job of this run_name first")
         dedup_languages = sorted(d for d in os.listdir(filtered) if os.path.isdir(os.path.join(filtered, d)))
     elif dedup_enabled(config) and not config["languages"]:
         print("languages: null: the dedup jobs are not submitted now. When the filter job is done, run this again")
@@ -254,7 +296,7 @@ def main() -> None:
             executor.run()
     for executor in executors:
         print(f"  {executor.job_name}: job {executor.job_id} ({executor.world_size} tasks)")
-    print(f"result: {config['output'].rstrip('/')}/output/<language>/*.parquet")
+    print(f"result: {config['output'].rstrip('/')}/output/<language>/{run_name(config)}/*.parquet")
 
 
 if __name__ == "__main__":
