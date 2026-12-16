@@ -90,6 +90,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--workers", type=int, default=WORKERS)
     parser.add_argument("--partition", default=PARTITION)
     parser.add_argument("--venv", default=VENV, help="'none' = do not activate an environment")
+    parser.add_argument("--nodelist", default=None, help="run every job on these nodes, e.g. node121")
     args = parser.parse_args()
     args.parquet = None if str(args.parquet).lower() == "none" else args.parquet
     args.venv = None if str(args.venv).lower() == "none" else args.venv
@@ -126,6 +127,7 @@ def submit(args: argparse.Namespace, source: str, idxbin: str, parquet: str | No
         "time": TIME,
         "mem_per_cpu_gb": 4,
         "venv_path": args.venv,
+        "sbatch_args": {"nodelist": args.nodelist} if args.nodelist else {},
     }
 
     # 1. tokenize
