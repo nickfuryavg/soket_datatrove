@@ -1,7 +1,8 @@
-"""Text parquet -> Megatron .bin/.idx on Slurm, written with the datatrove blocks directly (like examples/tokenize_c4.py).
+"""Text (parquet or jsonl) -> Megatron .bin/.idx on Slurm, written with the datatrove blocks directly (like
+examples/tokenize_c4.py).
 
 Stages, each one SlurmPipelineExecutor (one Slurm job array):
-    1. tokenize  ParquetReader + MegatronTokenizer       -> <IDXBIN>/<bucket>/*.bin/.idx (+ tokenized parquet)
+    1. tokenize  Parquet/JsonlReader + MegatronTokenizer -> <IDXBIN>/<bucket>/*.bin/.idx (+ tokenized parquet)
     2. verify    MegatronOutputVerifier                  -> <IDXBIN>/_verify/  (.bin/.idx vs parquet and manifests)
     3. combine   MegatronShardMerger       (optional)    -> <IDXBIN>_combined/ (merged shards)
     4. validate  MegatronShardValidator                  -> <shards>/_validation/ (every document)
@@ -12,13 +13,20 @@ Run it on a login node; it returns once the jobs are submitted. The same pipelin
 
     python scripts/megatron_tokenize/tokenize_megatron.py                      # settings below
     python scripts/megatron_tokenize/tokenize_megatron.py --input /data/text --idxbin /data/idxbin --tasks 280
+
+After scripts/nl_filter/filter_nl_multilingual.py (parquet with id and text in <output>/output/<language>/):
+--per-folder runs the stages above for every folder that has input files, each into its own <IDXBIN>/<language>/:
+
+    python scripts/megatron_tokenize/tokenize_megatron.py --per-folder --id-key id --quality-key none \
+        --input /data/nl_filter/output --idxbin /data/idxbin --parquet none
 """
 
 import argparse
+import fnmatch
 import os
 
 from datatrove.executor.slurm import SlurmPipelineExecutor
-from datatrove.pipeline.readers import ParquetReader
+from datatrove.pipeline.readers import JsonlReader, ParquetReader
 from datatrove.pipeline.tokens import EmptyTextAdapter, MegatronShardMerger, MegatronShardValidator, MegatronTokenizer
 from datatrove.pipeline.tokens.megatron_config import (
     CombineConfig,
@@ -33,7 +41,10 @@ from datatrove.pipeline.tokens.megatron_verify import MegatronOutputVerifier
 
 
 # ---------------------------------------------------------------- settings
-INPUT = "/data/text/my_topic"  # text parquet: uuid, text, quality_label
+INPUT = "/data/text/my_topic"  # text parquet: uuid, text, quality_label (or jsonl: id, text)
+INPUT_FORMAT = "parquet"  # parquet | jsonl
+ID_KEY = None  # id column (None = uuid for parquet, id for jsonl; the filter's parquet output has id)
+QUALITY_KEY = None  # column for the high/low split (None = quality_label for parquet, none for jsonl)
 IDXBIN = "/data/idxbin/my_topic"  # .bin/.idx output
 PARQUET = "/data/tokenized/my_topic"  # tokenized parquet output (None = not written)
 TOKENIZER = "/path/to/tokenizer.model"  # SentencePiece .model or HF tokenizer.json
@@ -56,6 +67,18 @@ def parse_args() -> argparse.Namespace:
     """Command-line overrides of the settings above."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--input", default=INPUT)
+    parser.add_argument("--input-format", choices=("parquet", "jsonl"), default=INPUT_FORMAT)
+    parser.add_argument("--id-key", default=ID_KEY, help="id column (default: uuid for parquet, id for jsonl)")
+    parser.add_argument(
+        "--quality-key",
+        default=QUALITY_KEY,
+        help="column for the high/low split; 'none' = no split (default: quality_label for parquet, none for jsonl)",
+    )
+    parser.add_argument(
+        "--per-folder",
+        action="store_true",
+        help="tokenize every folder under --input that has input files into <idxbin>/<its path> (e.g. web/hin_Deva)",
+    )
     parser.add_argument("--idxbin", default=IDXBIN)
     parser.add_argument("--parquet", default=PARQUET, help="'none' = no tokenized parquet")
     parser.add_argument("--tokenizer", default=TOKENIZER)
@@ -70,13 +93,33 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     args.parquet = None if str(args.parquet).lower() == "none" else args.parquet
     args.venv = None if str(args.venv).lower() == "none" else args.venv
+    _, default_id, default_quality = READ[args.input_format]
+    args.id_key = args.id_key or default_id
+    args.quality_key = default_quality if args.quality_key is None else args.quality_key
+    args.quality_key = None if str(args.quality_key).lower() == "none" else args.quality_key
     return args
 
 
-def main() -> None:
-    args = parse_args()
-    combined = f"{args.idxbin.rstrip('/')}_combined"
-    shards = combined if args.combine else args.idxbin  # what validate checks
+# what each input format reads: (files, id field, quality field used for the high/low split)
+READ = {"parquet": ("**/*.parquet", "uuid", "quality_label"), "jsonl": ("**/*.jsonl*", "id", None)}
+
+
+def input_folders(root: str, input_format: str) -> list[str]:
+    """Folders under root (relative paths, e.g. web/hin_Deva) that directly contain input files."""
+    pattern = READ[input_format][0].split("/")[-1]
+    return sorted(
+        os.path.relpath(folder, root)
+        for folder, _, files in os.walk(root)
+        if any(fnmatch.fnmatch(name, pattern) for name in files)
+    )
+
+
+def submit(args: argparse.Namespace, source: str, idxbin: str, parquet: str | None, job_name: str):
+    """The 5 stages for one input folder; returns the last one (checks.run() submits them all)."""
+    glob, id_key, quality_key = READ[args.input_format][0], args.id_key, args.quality_key
+    reader = JsonlReader if args.input_format == "jsonl" else ParquetReader
+    combined = f"{idxbin.rstrip('/')}_combined"
+    shards = combined if args.combine else idxbin  # what validate checks
     slurm = {  # the same for every stage
         "workers": args.workers,
         "partition": args.partition,
@@ -87,44 +130,42 @@ def main() -> None:
 
     # 1. tokenize
     tokenize = SlurmPipelineExecutor(
-        job_name=f"{JOB_NAME}_tokenize",
+        job_name=f"{job_name}_tokenize",
         pipeline=[
-            ParquetReader(
-                args.input,
-                glob_pattern="**/*.parquet",
+            reader(
+                source,
+                glob_pattern=glob,
                 text_key="text",
-                id_key="uuid",
-                adapter=EmptyTextAdapter(metadata_keys=["quality_label"]),
+                id_key=id_key,
+                adapter=EmptyTextAdapter(metadata_keys=[quality_key] if quality_key else []),
             ),
             MegatronTokenizer(
-                output_folder=args.idxbin,
-                parquet_folder=args.parquet,
+                output_folder=idxbin,
+                parquet_folder=parquet,
                 tokenizer_name_or_path=args.tokenizer,
                 vocab_size=args.vocab_size,
                 bos_id=BOS_ID,
                 eos_id=EOS_ID,
                 bos_token="<BOS>",  # HF tokenizer.json only: check these tokens have BOS_ID / EOS_ID
                 eos_token="<EOS>",
-                quality_key="quality_label",
+                quality_key=quality_key,  # None = no high/low split
                 target_shard_size=args.shard_size,
                 num_threads=CPUS_PER_TASK,
             ),
         ],
         tasks=args.tasks,
         cpus_per_task=CPUS_PER_TASK,
-        logging_dir=os.path.join(args.idxbin, "_datatrove_logs_tokenize"),
+        logging_dir=os.path.join(idxbin, "_datatrove_logs_tokenize"),
         **slurm,
     )
 
     # 2. verify: .bin/.idx against the tokenized parquet and the manifests; no special ids inside documents
     verify = SlurmPipelineExecutor(
-        job_name=f"{JOB_NAME}_verify",
-        pipeline=[
-            MegatronOutputVerifier(args.idxbin, os.path.join(args.idxbin, "_verify"), args.parquet, args.tokenizer)
-        ],
+        job_name=f"{job_name}_verify",
+        pipeline=[MegatronOutputVerifier(idxbin, os.path.join(idxbin, "_verify"), parquet, args.tokenizer)],
         tasks=min(args.tasks, CHECK_TASKS),
         cpus_per_task=4,
-        logging_dir=os.path.join(args.idxbin, "_datatrove_logs_verify"),
+        logging_dir=os.path.join(idxbin, "_datatrove_logs_verify"),
         depends=tokenize,
         **slurm,
     )
@@ -132,20 +173,18 @@ def main() -> None:
     # 3. combine (optional): plans from the tokenizer manifests when it starts
     if args.combine:
         combine = SlurmPipelineExecutor(
-            job_name=f"{JOB_NAME}_combine",
-            pipeline=[
-                MegatronShardMerger(None, combined, args.combine_target_size, lazy=True, idxbin_root=args.idxbin)
-            ],
+            job_name=f"{job_name}_combine",
+            pipeline=[MegatronShardMerger(None, combined, args.combine_target_size, lazy=True, idxbin_root=idxbin)],
             tasks=CHECK_TASKS,
             cpus_per_task=4,
-            logging_dir=os.path.join(args.idxbin, "_datatrove_logs_combine"),
+            logging_dir=os.path.join(idxbin, "_datatrove_logs_combine"),
             depends=tokenize,  # runs at the same time as verify
             **slurm,
         )
 
     # 4. validate: every document of the final shards
     validate = SlurmPipelineExecutor(
-        job_name=f"{JOB_NAME}_validate",
+        job_name=f"{job_name}_validate",
         pipeline=[
             MegatronShardValidator(
                 shards,
@@ -154,13 +193,13 @@ def main() -> None:
                 BOS_ID,
                 EOS_ID,
                 lazy=True,
-                manifest_root=None if args.combine else args.idxbin,
+                manifest_root=None if args.combine else idxbin,
                 combine_plan=os.path.join(combined, "combine_plan.json") if args.combine else None,
             )
         ],
         tasks=CHECK_TASKS,
         cpus_per_task=4,
-        logging_dir=os.path.join(args.idxbin, "_datatrove_logs_validate"),
+        logging_dir=os.path.join(idxbin, "_datatrove_logs_validate"),
         depends=combine if args.combine else tokenize,
         **slurm,
     )
@@ -169,24 +208,46 @@ def main() -> None:
     # It waits for two jobs (validate and verify): SlurmPipelineExecutor takes one `depends`, so this stage uses
     # MultiDependencySlurmExecutor, a SlurmPipelineExecutor that also waits for `extra_depends`.
     summary = MegatronTokenizeConfig(
-        input=InputConfig(path=args.input),
-        output=OutputConfig(idxbin=args.idxbin, parquet=args.parquet),
+        input=InputConfig(path=source, format=args.input_format, id_key=id_key, quality_key=quality_key),
+        output=OutputConfig(idxbin=idxbin, parquet=parquet),
         tokenizer=TokenizerConfig(path=args.tokenizer, vocab_size=args.vocab_size, bos_id=BOS_ID, eos_id=EOS_ID),
         combine=CombineConfig(enabled=args.combine, output=combined),
     )
     checks = MultiDependencySlurmExecutor(
-        job_name=f"{JOB_NAME}_checks",
+        job_name=f"{job_name}_checks",
         pipeline=[MegatronPipelineChecks(summary)],
         tasks=1,
         cpus_per_task=1,
-        logging_dir=os.path.join(args.idxbin, "_datatrove_logs_checks"),
+        logging_dir=os.path.join(idxbin, "_datatrove_logs_checks"),
         depends=validate,
         extra_depends=[verify],
         **{**slurm, "time": "02:00:00"},
     )
 
-    # submits every job array: each executor first submits the ones it depends on
-    checks.run()
+    return checks
+
+
+def main() -> None:
+    args = parse_args()
+    if not args.per_folder:
+        jobs = [(args.input, args.idxbin, args.parquet, JOB_NAME)]
+    else:
+        folders = input_folders(args.input, args.input_format)
+        if not folders:
+            raise SystemExit(f"no {READ[args.input_format][0]} files under {args.input}")
+        jobs = [
+            (
+                os.path.join(args.input, folder),
+                os.path.join(args.idxbin, folder),
+                os.path.join(args.parquet, folder) if args.parquet else None,
+                f"{JOB_NAME}_{folder.replace(os.sep, '_')}",
+            )
+            for folder in folders
+        ]
+    for source, idxbin, parquet, job_name in jobs:
+        # submits every job array of this folder: each executor first submits the ones it depends on
+        submit(args, source, idxbin, parquet, job_name).run()
+        print(f"submitted {job_name}: {source} -> {idxbin}")
 
 
 if __name__ == "__main__":

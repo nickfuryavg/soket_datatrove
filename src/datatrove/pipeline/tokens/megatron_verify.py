@@ -204,12 +204,17 @@ def _chunk_is_clean(
 
 
 def _count_input_rows(folder: DataFolder, glob_pattern: str) -> int:
+    """Rows of the input files: parquet from its metadata, anything else as jsonl (one non-empty line per row)."""
     import pyarrow.parquet as pq
 
     rows = 0
     for name in folder.list_files(glob_pattern=glob_pattern):
-        with folder.open(name, "rb") as f:
-            rows += pq.ParquetFile(f).metadata.num_rows
+        if name.endswith(".parquet"):
+            with folder.open(name, "rb") as f:
+                rows += pq.ParquetFile(f).metadata.num_rows
+        else:
+            with folder.open(name, "rt", compression="infer") as f:
+                rows += sum(1 for line in f if line.strip())
     return rows
 
 
@@ -506,7 +511,7 @@ def merge_verify_reports(report_paths: list[str], expected_manifests: int | None
 
 
 def count_input_rows(input_folder: DataFolderLike, input_glob: str = "**/*.parquet") -> int:
-    """Rows of every parquet file matching ``input_glob`` (from the parquet metadata)."""
+    """Rows of every input file matching ``input_glob`` (parquet: from its metadata; jsonl: non-empty lines)."""
     return _count_input_rows(get_datafolder(input_folder), input_glob)
 
 

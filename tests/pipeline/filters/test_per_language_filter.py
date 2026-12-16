@@ -77,6 +77,23 @@ class TestPerLanguageFilter(unittest.TestCase):
         # a 2-word text: the first quality filter in the FineWeb-2 order (gopher_rep) drops it
         self.assertEqual(step.filter(doc("hin_Deva", text="बहुत छोटा")), (False, "gopher_rep"))
 
+    def test_language_aliases(self):
+        """GlotLID often labels Hindi as Angika (anp_Deva): with an alias the page is treated as Hindi."""
+        step = PerLanguageFilter(CONFIGS, languages=["hin_Deva"], language_aliases={"anp_Deva": "hin_Deva"})
+        with open(f"{CONFIGS}/hin_Deva.yml") as f:
+            min_score = yaml.safe_load(f)["language_score"]
+        page = doc("anp_Deva", score=min_score - 0.01)
+        self.assertEqual(step.filter(page), (False, "language_score"))  # Hindi's minimum score is used
+        self.assertEqual(
+            (page.metadata["language"], page.metadata["language_script"], page.metadata["glotlid_language"]),
+            ("hin", "Deva", "anp_Deva"),
+        )
+        self.assertEqual(
+            PerLanguageFilter(CONFIGS, languages=["hin_Deva"]).filter(doc("anp_Deva")), (False, "not_selected")
+        )
+        with self.assertRaises(ValueError):
+            PerLanguageFilter(CONFIGS, language_aliases={"anp_Deva": "hindi"})
+
     def test_dropped_documents_saved_by_reason_and_language(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp)
@@ -94,15 +111,17 @@ class TestPerLanguageFilter(unittest.TestCase):
 
 
 class TestFilterNlMultilingualScript(unittest.TestCase):
-    def test_pipeline(self):
+    def setUp(self):
         spec = importlib.util.spec_from_file_location("filter_nl_multilingual", SCRIPT)
-        script = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(script)
+        self.script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.script)
         with open(SCRIPT_CONFIG) as f:
-            config = yaml.safe_load(f)
-        config["output"] = "/out"
-        config["language_configs"] = os.path.abspath(CONFIGS)
-        executor = script.build_executor(config)
+            self.config = yaml.safe_load(f)
+        self.config["output"] = "/out"
+        self.config["language_configs"] = os.path.abspath(CONFIGS)
+
+    def test_pipeline(self):
+        executor = self.script.build_executor(self.config)
         self.assertEqual(
             [type(step) for step in executor.pipeline],
             [
@@ -120,8 +139,58 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         lid, per_language = executor.pipeline[3], executor.pipeline[4]
         self.assertEqual((lid.backend, lid.label_only), ("glotlid", True))
         self.assertEqual(per_language.config_folder, os.path.abspath(CONFIGS))
+        self.assertEqual(per_language.language_aliases["anp_Deva"], "hin_Deva")
         self.assertEqual(per_language.exclusion_writer.output_folder.path, "/out/removed")
-        self.assertEqual(executor.pipeline[-1].output_folder.path, "/out/output")
+        self.assertEqual(executor.pipeline[-1].output_folder.path, "/out/filtered")  # dedup writes output/
+        self.config["dedup"]["enabled"] = False
+        self.assertEqual(self.script.build_executor(self.config).pipeline[-1].output_folder.path, "/out/output")
+
+    def test_dedup_jobs(self):
+        self.config["languages"] = ["hin_Deva", "eng_Latn"]
+        executors = self.script.build_executors(self.config)
+        names = [ex.job_name for ex in executors]
+        self.assertEqual(
+            names,
+            ["nl_filter_multilingual"]
+            + [f"nl_filter_multilingual_{lang}_mh{i}" for lang in ("hin_Deva", "eng_Latn") for i in (1, 2, 3, 4)],
+        )
+        for start in (1, 5):  # each language: mh1 waits for the filter job, then each job for the one before it
+            chain = [executors[0]] + executors[start : start + 4]
+            for before, after in zip(chain, chain[1:]):
+                self.assertIs(after.depends, before)
+        hindi = executors[1:5]
+        self.assertEqual(hindi[0].pipeline[0].data_folder.path, "/out/filtered/hin_Deva")
+        self.assertEqual(hindi[0].pipeline[1].language, "hin_Deva")
+        self.assertEqual(hindi[1].world_size, 14 * self.config["dedup"]["tasks_per_bucket"])
+        self.assertEqual(hindi[2].world_size, 1)
+        self.assertEqual(hindi[3].pipeline[-1].output_folder.path, "/out/output/hin_Deva")
+        self.assertEqual(hindi[3].pipeline[1].exclusion_writer.output_folder.path, "/out/removed/dedup/hin_Deva")
+        # --dedup-only: only the dedup jobs of the given languages, no dependency on a filter job
+        only = self.script.build_executors(self.config, dedup_languages=["tel_Telu"])
+        self.assertEqual(
+            [ex.job_name for ex in only], [f"nl_filter_multilingual_tel_Telu_mh{i}" for i in (1, 2, 3, 4)]
+        )
+        self.assertIsNone(only[0].depends)
+
+    def test_sbatch_args(self):
+        self.config["languages"] = ["hin_Deva"]
+        self.config["slurm"]["sbatch_args"] = {"nodelist": "node[1-2]"}
+        for executor in self.script.build_executors(self.config):
+            self.assertEqual(executor._sbatch_args, {"nodelist": "node[1-2]"})
+
+    def test_all_languages_submits_no_dedup_jobs(self):
+        self.config["languages"] = None  # unknown until the filter job is done: --dedup-only later
+        self.assertEqual(len(self.script.build_executors(self.config)), 1)
+
+    def test_placeholders(self):
+        import pyarrow.parquet as pq
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        self.config.update(output=tmp, languages=["tam_Taml"])
+        executors = self.script.build_executors(self.config)
+        self.script.add_placeholders(executors)
+        self.assertEqual(pq.read_table(f"{tmp}/filtered/tam_Taml/placeholder.parquet").num_rows, 0)
 
 
 if __name__ == "__main__":

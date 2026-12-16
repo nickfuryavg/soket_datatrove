@@ -4,7 +4,8 @@ Example config (every key except ``input.path``, ``output.idxbin`` and ``tokeniz
 
     input:
       path: /data/text/<topic>          # parquet with uuid, text, quality_label
-      glob: "**/*.parquet"
+      format: parquet                   # parquet | jsonl (e.g. the output of scripts/nl_filter/filter_nl.py)
+      glob: null                        # null = **/*.parquet or **/*.jsonl* (by format)
       text_key: text
       id_key: uuid
       quality_key: quality_label        # null = no high/low split
@@ -71,8 +72,9 @@ class InputConfig:
     """Where the text comes from.
 
     Attributes:
-        path: folder with the text parquet files.
-        glob: files to read inside ``path``.
+        path: folder with the text files.
+        format: ``parquet`` or ``jsonl`` (``.jsonl``, ``.jsonl.gz``, ...; one JSON object per line).
+        glob: files to read inside ``path`` (``None`` = ``**/*.parquet`` or ``**/*.jsonl*``, by ``format``).
         text_key: text column.
         id_key: document id column.
         quality_key: column used for the high/low split (``None`` = no split).
@@ -80,11 +82,20 @@ class InputConfig:
     """
 
     path: str
-    glob: str = "**/*.parquet"
+    format: str = "parquet"
+    glob: str | None = None
     text_key: str = "text"
     id_key: str = "uuid"
     quality_key: str | None = "quality_label"
     limit: int = -1
+
+
+INPUT_FORMATS = {"parquet": "**/*.parquet", "jsonl": "**/*.jsonl*"}  # format -> default glob
+
+
+def input_glob(inp: InputConfig) -> str:
+    """The files to read: ``inp.glob``, or the default of ``inp.format``."""
+    return inp.glob or INPUT_FORMATS[inp.format]
 
 
 @dataclass
@@ -421,6 +432,10 @@ def validate_config(config: MegatronTokenizeConfig, check_paths: bool = True) ->
         ConfigError: on the first invalid value.
     """
     tok, run, shard = config.tokenizer, config.run, config.sharding
+    if config.input.format not in INPUT_FORMATS:
+        raise ConfigError(f"input.format must be one of {tuple(INPUT_FORMATS)}, got {config.input.format!r}")
+    if config.input.format == "jsonl" and input_glob(config.input).endswith(".parquet"):
+        raise ConfigError(f"input.glob {config.input.glob!r} matches parquet files but input.format is jsonl")
     if tok.backend not in TOKENIZER_BACKENDS:
         raise ConfigError(f"tokenizer.backend must be one of {TOKENIZER_BACKENDS}, got {tok.backend!r}")
     if tok.bos_id == tok.eos_id:
@@ -574,7 +589,7 @@ def resolve_tokenizer_threads(
 
 
 def build_pipeline(config: MegatronTokenizeConfig, tokenizer_threads: int | None = None) -> list:
-    """Build ``[ParquetReader, MegatronTokenizer]`` from a config.
+    """Build ``[ParquetReader or JsonlReader, MegatronTokenizer]`` from a config.
 
     Args:
         config: a validated config.
@@ -583,13 +598,14 @@ def build_pipeline(config: MegatronTokenizeConfig, tokenizer_threads: int | None
     Returns:
         The pipeline steps.
     """
-    from datatrove.pipeline.readers import ParquetReader
+    from datatrove.pipeline.readers import JsonlReader, ParquetReader
 
     inp, tok, shard = config.input, config.tokenizer, config.sharding
+    reader = JsonlReader if inp.format == "jsonl" else ParquetReader
     return [
-        ParquetReader(
+        reader(
             inp.path,
-            glob_pattern=inp.glob,
+            glob_pattern=input_glob(inp),
             text_key=inp.text_key,
             id_key=inp.id_key,
             adapter=EmptyTextAdapter(metadata_keys=[inp.quality_key] if inp.quality_key else []),
@@ -744,7 +760,7 @@ def pipeline_checks(config: MegatronTokenizeConfig) -> dict:
     checks: dict[str, dict] = {}
     summary: dict[str, Any] = {"tokenised": totals | {"shards": len(shards), "bin_bytes": bin_bytes}}
     checks["tokenised_manifests"] = {"manifests": totals["manifests"], "ok": totals["manifests"] > 0}
-    input_rows = count_input_rows(config.input.path, config.input.glob)
+    input_rows = count_input_rows(config.input.path, input_glob(config.input))
     written_plus_skipped = totals["documents_written"] + totals["documents_skipped"]
     checks["input_rows"] = {"input": input_rows, "written_plus_skipped": written_plus_skipped}
     checks["input_rows"]["ok"] = input_rows == written_plus_skipped

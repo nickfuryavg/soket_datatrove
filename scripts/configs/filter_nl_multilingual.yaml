@@ -1,11 +1,12 @@
 # Settings for scripts/nl_filter/filter_nl_multilingual.py: it reads Common Crawl WARC files, finds the language of
-# every page and runs the FineWeb-2 filters of that language (FineWeb filters for english). No deduplication.
-# Run it on the login node (it only submits the Slurm job):
+# every page and runs the FineWeb-2 filters of that language (FineWeb filters for english), then removes
+# near-duplicates in each language (MinHash, as in FineWeb-2).
+# Run it on the login node (it only submits the Slurm jobs):
 #   python scripts/nl_filter/filter_nl_multilingual.py --config scripts/configs/filter_nl_multilingual.yaml
 
 input:
   # folder with the WARC files (a local folder or s3://...)
-  path: /data/commoncrawl/CC-MAIN-2023-50/segments
+  path: /projects/data/home_backup2/sandipan/Data_Processing/input/indic22
   # which files inside that folder to read: Common Crawl keeps them in <segment>/warc/
   glob: "*/warc/*"
   # how many pages each task reads at most. -1 = read everything.
@@ -13,18 +14,48 @@ input:
   limit: -1
 
 # where everything is written. Use a new folder for every run. Inside it you get:
-#   output/<language>/          the pages that passed (parquet), e.g. output/hin_Deva/, output/eng_Latn/
-#   removed/<reason>/<language>/  the pages each filter dropped (jsonl), e.g. removed/gopher_qual/tel_Telu/ (removed/url/ for the url filter)
-#   logs/stats.json             how many pages went in and out of every step (and kept_<language> counts)
-output: /data/fineweb2/CC-MAIN-2023-50
+#   output/<language>/          final result (parquet: text, id, metadata), e.g. output/hin_Deva/, output/eng_Latn/
+#   filtered/<language>/        the pages that passed the filters, before dedup (parquet)
+#   removed/<reason>/<language>/  the pages each filter dropped (jsonl), e.g. removed/gopher_qual/tel_Telu/
+#                               (removed/url/ for the url filter, removed/dedup/<language>/ for the duplicates)
+#   minhash/<language>/         dedup work files
+#   logs/filter/stats.json      how many pages went in and out of every step (and kept_<language> counts)
+#   logs/<language>/            logs of the dedup jobs
+output: /projects/data/home_backup2/sandipan/Data_Processing/output_intemediate/soket_datatrove
 
 # which languages to keep, as <language>_<script> codes, e.g. [hin_Deva, tel_Telu, eng_Latn].
 # null = every language that has a config (plus english). Others go to removed/not_selected/<language>/
-languages: null
+# (with null, the dedup jobs can only be submitted after the filter job: run the script again with --dedup-only)
+# Below: english and the 22 scheduled languages of India (Manipuri in both its scripts)
+languages: [eng_Latn, asm_Beng, ben_Beng, brx_Deva, doi_Deva, guj_Gujr, hin_Deva, kan_Knda, kas_Arab, gom_Deva,
+  mai_Deva, mal_Mlym, mni_Beng, mni_Mtei, mar_Deva, npi_Deva, ory_Orya, pan_Guru, san_Deva, sat_Olck, snd_Arab,
+  tam_Taml, tel_Telu, urd_Arab]
+
+# GlotLID labels that count as another language. GlotLID often labels Hindi as a close Hindi-belt language
+# (Angika, Bhojpuri, Magahi, Awadhi, Chhattisgarhi): these pages are treated as Hindi (its filters, its folder,
+# its minimum score); the GlotLID label stays in metadata.glotlid_language. {} = none
+language_aliases:
+  anp_Deva: hin_Deva
+  bho_Deva: hin_Deva
+  mag_Deva: hin_Deva
+  awa_Deva: hin_Deva
+  hne_Deva: hin_Deva
 
 # folder with one file of thresholds and stopwords per language (copied from the FineWeb-2 repo).
 # a relative path is taken from the folder of this yaml file
 language_configs: fineweb2_languages
+
+dedup:
+  # false = no dedup: the filter job writes straight to output/
+  enabled: true
+  # job 2 (buckets) runs 14 buckets x this many tasks. For a whole crawl use e.g. 10
+  tasks_per_bucket: 1
+  bucket_cpus_per_task: 3
+  # job 3 (clusters) is one task per language that holds all its duplicate pairs in memory.
+  # small test: 4 CPUs x 4 GB; for a whole crawl use e.g. 8 x 25
+  cluster_cpus_per_task: 4
+  cluster_mem_per_cpu_gb: 4
+  cluster_time: "30:00:00"
 
 slurm:
   # name of the job in squeue
@@ -32,15 +63,17 @@ slurm:
   # how many pieces the work is split into. Each task reads its share of the WARC files,
   # so use at most the number of WARC files. Keep the same number if you run it again:
   # finished tasks are skipped and only the missing ones run
-  tasks: 140
+  tasks: 3
   # how many tasks may run at the same time. -1 = no limit (as many as Slurm allows)
   workers: -1
   # Slurm partition to run on
   partition: defq
   # time limit for each task (hours:minutes:seconds)
-  time: "24:00:00"
+  time: "02:00:00"
   # CPUs and memory (GB per CPU) for each task. GlotLID and the tokenizers of many languages need more memory
   cpus_per_task: 2
   mem_per_cpu_gb: 8
+  # extra sbatch options for every job, e.g. {nodelist: "soketlab-slurm[042,081]"}. {} = none
+  sbatch_args: {}
   # python environment with datatrove installed; every task activates it before it starts
-  venv_path: /projects/data/datasets/code_data/sai_rupesh/datatrove/.venv/bin/activate
+  venv_path: /projects/data/home_backup2/sandipan/Data_Processing/soket_datatrove/.venv/bin/activate

@@ -567,7 +567,8 @@ python -m datatrove.pipeline.tokens.megatron_config --config config.yaml --execu
 ```
 
 Quick start from a clone of this repository:
-1. Install: `pip install -e ".[tokenization]"` (sentencepiece 0.2.1, tokenizers, pyarrow, pyyaml).
+1. Install: `pip install -e ".[tokenization]"` (sentencepiece 0.2.1, tokenizers, pyarrow, pyyaml); for jsonl input
+   also `".[io]"` (orjson).
 2. Get the tokenizer file: it is not part of the repository. Use the SentencePiece `.model` or the HuggingFace
    `tokenizer.json` your model was trained with, and check it with `tokenizer.sha256` if needed.
 3. Copy [config.yaml](scripts/megatron_tokenize/config.yaml) and set `input.path`, `output.idxbin`,
@@ -576,6 +577,7 @@ Quick start from a clone of this repository:
 
 Input: parquet files under `input.path` (any depth) with a `uuid` and a `text` column, and optionally
 `quality_label` (`high`/`medium` go to `high/`, anything else to `low/`; `input.quality_key: null` = no split).
+`input.format: jsonl` reads jsonl files (`.jsonl`, `.jsonl.gz`, ...) instead.
 
 Output:
 ```
@@ -603,6 +605,16 @@ Options worth knowing:
 The same pipeline written with the blocks directly (one executor per stage, like the other examples):
 [tokenize_megatron.py](scripts/megatron_tokenize/tokenize_megatron.py); edit the settings at its top and run it with
 `python scripts/megatron_tokenize/tokenize_megatron.py`. It gives the same files as the YAML run.
+
+From web crawl to `.bin/.idx`, for many languages, in two runs (each one command that submits Slurm jobs):
+1. [filter_nl_multilingual.py](scripts/nl_filter/filter_nl_multilingual.py) with
+   [filter_nl_multilingual.yaml](scripts/configs/filter_nl_multilingual.yaml): WARC -> text -> language (GlotLID)
+   -> the [FineWeb-2](https://github.com/huggingface/fineweb-2) filters of each language (English: FineWeb) ->
+   MinHash dedup per language -> `output/<language>/*.parquet` (`text`, `id`, `metadata`).
+   Needs `".[io,processing,multilingual]"`.
+2. `python scripts/megatron_tokenize/tokenize_megatron.py --per-folder --id-key id --quality-key none
+   --input <output>/output --idxbin /data/idxbin`: every language folder -> `/data/idxbin/<language>/` (one
+   Megatron dataset per language, so the training mix can weight each one).
 
 The steps can also be run on their own:
 ```bash

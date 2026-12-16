@@ -7,8 +7,9 @@
 #                        once the jobs are submitted (see the slurm section).
 # Only input.path, output.idxbin and tokenizer.path are required; everything else shows its default.
 input:
-  path: /data/text/my_topic            # folder with the text parquet files
-  glob: "**/*.parquet"
+  path: /data/text/my_topic            # folder with the text files
+  format: parquet                      # parquet | jsonl (filter_nl.py output: id_key: id, quality_key: null)
+  glob: "**/*.parquet"                 # null = **/*.parquet or **/*.jsonl* (by format)
   text_key: text
   id_key: uuid
   quality_key: quality_label           # high/medium -> high/, anything else -> low/; null = no split

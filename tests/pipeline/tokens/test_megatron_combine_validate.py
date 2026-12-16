@@ -544,6 +544,19 @@ class _PipelineBase(_Tmp):
         with open(self.p("idx", "topic", "pipeline_summary.json")) as f:
             return json.load(f)
 
+    def write_jsonl(self, folder: str) -> None:
+        """The parquet input as jsonl.gz (like scripts/nl_filter/filter_nl.py writes it: id, text, metadata)."""
+        import gzip
+
+        import pyarrow.parquet as pq
+
+        os.makedirs(folder)
+        for i in range(3):
+            rows = pq.read_table(self.p("in", f"part{i}.parquet")).to_pylist()
+            with gzip.open(os.path.join(folder, f"{i:05d}.jsonl.gz"), "wt") as f:
+                for row in rows:
+                    f.write(json.dumps({"id": row["uuid"], "text": row["text"], "metadata": {"url": "x"}}) + "\n")
+
 
 @require_sentencepiece
 @require_pyarrow
@@ -560,6 +573,51 @@ class TestPipeline(_PipelineBase):
         self.assertEqual(summary["checks"]["input_rows"]["input"], 60)
         self.assertGreater(summary["combine"]["merged_shards"], 1)
         self.assertTrue(os.path.isdir(self.p("idx", "topic_combined", "topic", "high")))
+
+    def test_jsonl_input(self):
+        """input.format: jsonl reads the filter's output; same token ids as the parquet input (no high/low split)."""
+        from datatrove.pipeline.tokens.megatron_config import main
+
+        self.write_jsonl(self.p("in_jsonl"))
+        jsonl = {"path": self.p("in_jsonl"), "format": "jsonl", "id_key": "id", "quality_key": None}
+        self.assertEqual(main(["--config", self.config(input=jsonl)]), 0)
+        summary = self.summary()
+        self.assertTrue(summary["passed"], summary["checks"])
+        self.assertEqual(summary["checks"]["documents"]["combined"], 57)  # 60 rows - 3 empty
+        self.assertEqual(summary["checks"]["input_rows"]["input"], 60)
+
+        def tokens(root: str) -> dict:
+            out = {}
+            for folder, _, files in os.walk(root):
+                for name in files:
+                    if name.endswith(".parquet"):
+                        for row in pq.read_table(os.path.join(folder, name)).to_pylist():
+                            out[row["uuid"]] = row["tokens"]
+            return out
+
+        import pyarrow.parquet as pq
+
+        by_jsonl = tokens(self.p("pq", "topic"))
+        parquet_input = {"quality_key": None, "path": self.p("in")}
+        self.assertEqual(
+            main(
+                [
+                    "--config",
+                    self.config(input=parquet_input, output={"idxbin": self.p("idx2"), "parquet": self.p("pq2")}),
+                ]
+            ),
+            0,
+        )
+        self.assertEqual(len(by_jsonl), 57)
+        self.assertEqual(by_jsonl, tokens(self.p("pq2")))
+
+    def test_jsonl_with_parquet_glob(self):
+        from datatrove.pipeline.tokens.megatron_config import ConfigError, load_config
+
+        with self.assertRaisesRegex(ConfigError, "input.format is jsonl"):
+            load_config(self.config(input={"format": "jsonl", "glob": "**/*.parquet"}))
+        with self.assertRaisesRegex(ConfigError, "input.format"):
+            load_config(self.config(input={"format": "csv"}))
 
     def test_without_combine(self):
         from datatrove.pipeline.tokens.megatron_config import main
@@ -1553,3 +1611,42 @@ class TestExampleScript(_PipelineBase):
                 self.assertTrue(yaml_files)
                 self.assertEqual(sorted(script_files), sorted(yaml_files))
                 self.assertEqual(script_files, yaml_files)
+
+    def test_per_folder_jsonl(self):
+        """Run 2 after filter_nl.py: one command tokenizes every <domain>/<language> folder into its own idxbin."""
+        import subprocess
+        import sys
+
+        import sentencepiece as spm
+
+        script = os.path.join(
+            os.path.dirname(__file__), "..", "..", "..", "scripts", "megatron_tokenize", "tokenize_megatron.py"
+        )
+        for language in ("eng_Latn", "hin_Deva"):
+            self.write_jsonl(self.p("filtered", "output", "web", language))
+        vocab = spm.SentencePieceProcessor(model_file=self.model).get_piece_size()
+        args = ["--input", self.p("filtered", "output"), "--idxbin", self.p("idxbin"), "--parquet", "none"]
+        args += ["--input-format", "jsonl", "--per-folder", "--tokenizer", self.model, "--vocab-size", str(vocab)]
+        args += ["--venv", "none", "--tasks", "3", "--shard-size", "300B", "--combine-target-size", "1KB"]
+        slurm = FakeSlurm(self.p("fake_slurm"))
+        out = subprocess.run(
+            [sys.executable, script, *args], capture_output=True, text=True, env=dict(os.environ, PATH=slurm.path)
+        )
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        names = {j["sbatch"]["job-name"] for j in slurm.jobs() if "merge_stats" not in j["script"]}
+        self.assertEqual(
+            names,
+            {
+                f"megatron_web_{language}_{stage}"
+                for language in ("eng_Latn", "hin_Deva")
+                for stage in ("tokenize", "verify", "combine", "validate", "checks")
+            },
+        )
+        self.assertEqual(set(slurm.run_jobs().values()), {0})
+        for language in ("eng_Latn", "hin_Deva"):
+            with self.subTest(language=language):
+                with open(self.p("idxbin", "web", language, "pipeline_summary.json")) as f:
+                    summary = json.load(f)
+                self.assertTrue(summary["passed"], summary["checks"])
+                self.assertEqual(summary["checks"]["documents"], {"tokenised": 57, "combined": 57, "ok": True})
+                self.assertTrue(os.path.isdir(self.p("idxbin", "web", f"{language}_combined")))

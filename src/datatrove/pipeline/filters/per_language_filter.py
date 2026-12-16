@@ -84,6 +84,10 @@ class PerLanguageFilter(BaseFilter):
         exclusion_writer: saves the dropped documents. The drop reason is in the "filter_reason" metadata, so
             output_filename="${filter_reason}/${language}_${language_script}/${rank}.jsonl.gz" gives one folder
             per reason and language
+        language_aliases: GlotLID labels to treat as another language, e.g. {"anp_Deva": "hin_Deva"}: GlotLID often
+            labels Hindi as a close Hindi-belt language (Angika, Bhojpuri, Magahi, ...). The document then gets the
+            new language (and its filters, folder and minimum score); the GlotLID label is kept in
+            metadata["glotlid_language"]
     """
 
     name = "🌐 Per-language filters"
@@ -93,12 +97,17 @@ class PerLanguageFilter(BaseFilter):
         config_folder: str,
         languages: list[str] | None = None,
         exclusion_writer: DiskWriter | None = None,
+        language_aliases: dict[str, str] | None = None,
     ):
         super().__init__(exclusion_writer)
         if not os.path.isdir(config_folder):
             raise FileNotFoundError(f"language config folder {config_folder} does not exist")
         self.config_folder = config_folder
         self.languages = languages
+        self.language_aliases = dict(language_aliases or {})
+        for label, target in self.language_aliases.items():
+            if len(target.split("_")) != 2:
+                raise ValueError(f"language_aliases: {label} -> {target!r}, the target must look like hin_Deva")
         self._filters = {}  # language -> its filters, or why it is not processed. built the first time it is seen
 
     def get_filters(self, lang_script: str) -> list | str:
@@ -123,6 +132,12 @@ class PerLanguageFilter(BaseFilter):
 
     def filter(self, doc: Document) -> bool | tuple[bool, str]:
         lang_script = f"{doc.metadata['language']}_{doc.metadata['language_script']}"
+        if lang_script in self.language_aliases:
+            target = self.language_aliases[lang_script]
+            self.stat_update(f"renamed_{lang_script}")
+            doc.metadata["glotlid_language"] = lang_script
+            doc.metadata["language"], doc.metadata["language_script"] = target.split("_")
+            lang_script = target
         filters = self.get_filters(lang_script)
         if isinstance(filters, str):  # this language is not processed
             return False, filters
