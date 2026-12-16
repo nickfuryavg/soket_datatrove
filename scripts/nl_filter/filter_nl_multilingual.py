@@ -8,7 +8,7 @@ batches can share one output folder without overwriting or skipping each other.
 
 1. filter job: we extract the text of every page and find its language with GlotLID; every page goes through the
    filters of its own language, with the thresholds of scripts/configs/fineweb2_languages/<language>_<script>.yml
-   (english uses the FineWeb filters); final touches: ftfy, pii removal, table artifacts
+   (english uses the FineWeb filters); final touches: ftfy, pii removal (emails, ips, phone numbers), table artifacts
    -> filtered/<run_name>/<language>/*.parquet   (output/<language>/<run_name>/ directly if dedup is off)
 2. dedup: for every language, MinHash deduplication as in FineWeb-2 (4 Slurm jobs, each one waits for the one
    before it). With dedup.incremental, the batch is also deduplicated against every earlier batch: the MinHash
@@ -38,7 +38,7 @@ from datatrove.pipeline.dedup import MinhashDedupCluster, MinhashDedupFilter, Mi
 from datatrove.pipeline.dedup.minhash import MinhashConfig, MinhashDedupBuckets
 from datatrove.pipeline.extractors import Trafilatura
 from datatrove.pipeline.filters import LanguageFilter, PerLanguageFilter, URLFilter
-from datatrove.pipeline.formatters import FTFYFormatter, PIIFormatter, SymbolLinesFormatter
+from datatrove.pipeline.formatters import FTFYFormatter, PhoneFormatter, PIIFormatter, SymbolLinesFormatter
 from datatrove.pipeline.readers import ParquetReader, WarcReader
 from datatrove.pipeline.writers import JsonlWriter, ParquetWriter
 from datatrove.utils.hashing import HashConfig
@@ -123,7 +123,9 @@ def build_executor(config: dict) -> SlurmPipelineExecutor:
                 ),
             ),
             FTFYFormatter(),  # fix encoding issues. Important in a multilingual setting
-            PIIFormatter(),  # remove PII
+            PIIFormatter(),  # remove PII: emails and IP addresses
+            # phone numbers (Indian mobiles and landlines, any number with a + country code). pii.phones: false = off
+            *([PhoneFormatter()] if config.get("pii", {}).get("phones", True) else []),
             SymbolLinesFormatter(symbols_to_remove=["|"], replace_char="\n"),  # fix trafilatura table artifacts
             ParquetWriter(kept, output_filename=kept_name),  # one folder per language
         ],

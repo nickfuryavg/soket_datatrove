@@ -50,6 +50,11 @@ language_aliases:
 # a relative path is taken from the folder of this yaml file
 language_configs: fineweb2_languages
 
+pii:
+  # emails and IP addresses are always masked. true = also mask phone numbers (Indian mobiles and landlines, and any
+  # number written with a + country code): +91 98765 43210 -> +91 00000 00000
+  phones: true
+
 dedup:
   # false = no dedup: the filter job writes straight to output/
   enabled: true

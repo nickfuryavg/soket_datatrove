@@ -19,7 +19,7 @@ from datatrove.pipeline.filters import (
     PerLanguageFilter,
     URLFilter,
 )
-from datatrove.pipeline.formatters import FTFYFormatter, PIIFormatter, SymbolLinesFormatter
+from datatrove.pipeline.formatters import FTFYFormatter, PhoneFormatter, PIIFormatter, SymbolLinesFormatter
 from datatrove.pipeline.readers import WarcReader
 from datatrove.pipeline.writers import JsonlWriter, ParquetWriter
 
@@ -133,6 +133,7 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
                 PerLanguageFilter,
                 FTFYFormatter,
                 PIIFormatter,
+                PhoneFormatter,
                 SymbolLinesFormatter,
                 ParquetWriter,
             ],
@@ -146,6 +147,8 @@ class TestFilterNlMultilingualScript(unittest.TestCase):
         self.assertEqual(executor.pipeline[-1].output_folder.path, "/out/filtered/b1")  # dedup writes output/
         self.assertEqual(executor.logging_dir.path, "/out/logs/b1/filter")
         self.assertEqual(executor.job_name, "nl_filter_multilingual_b1")
+        self.config["pii"] = {"phones": False}
+        self.assertNotIn(PhoneFormatter, [type(step) for step in self.script.build_executor(self.config).pipeline])
         self.config["dedup"]["enabled"] = False
         writer = self.script.build_executor(self.config).pipeline[-1]
         self.assertEqual(writer.output_folder.path, "/out/output")
