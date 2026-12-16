@@ -5,6 +5,7 @@ from .gopher_quality_filter import GopherQualityFilter
 from .gopher_repetition_filter import GopherRepetitionFilter
 from .lambda_filter import LambdaFilter
 from .language_filter import LanguageFilter
+from .per_language_filter import PerLanguageFilter
 from .regex_filter import RegexFilter
 from .sampler_filter import SamplerFilter
 from .unigram_log_probs import UnigramLogProbFilter
